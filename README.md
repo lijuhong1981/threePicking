@@ -15,7 +15,7 @@
 
 ### InstancedSprite 拾取
 
-> 需额外安装 `@lijuhong1981/three.instancedsprite`（可选 peer 依赖）。
+> 需额外安装 `@lijuhong1981/three.instancedsprite`（可选 peer 依赖，版本 >= 2.2.5）。
 
 ```js
 import { InstancedSpriteCollection } from "@lijuhong1981/three.instancedsprite";
@@ -31,6 +31,21 @@ if (result && result.instancedSprite) {
     console.log('所属集合：', result.root); // InstancedSpriteCollection
 }
 ```
+
+## 拾取模式
+
+| 模式 | 说明 | 适用场景 |
+|---|---|---|
+| `PickingMode.FAST` | 纯 GPU：颜色拾取确定对象，深度拾取确定位置 | 超大场景、对位置精度要求不高 |
+| `PickingMode.NORMAL`（默认） | GPU 拾取确定对象，再用射线检测精化位置 | 推荐，兼顾性能与精度 |
+| `PickingMode.PRECISION` | 纯 CPU 射线检测 | 对象较少、需要最精确结果 |
+
+### 精度说明
+
+- GPU 拾取会在光标周围采样 3×3 个设备像素，中心像素优先；非中心像素只对 `Line` / `LineSegments2` / `Points` 放宽命中，避免普通网格/精灵的拾取范围被放大。
+- `FAST` 模式下，`Sprite`（广告牌）和 `Line2` / `LineSegments2`（实例化粗线）的 `position` 可能不准确；需要精确位置时建议使用 `NORMAL`。
+- `Points` 的 GPU `position` 位于点所在深度的平面上；`NORMAL` / `PRECISION` 会通过射线检测得到点的精确位置。
+- 射线检测 `Points` 时，会在阈值内的多个顶点中优先选择离射线最近的那个，避免选中相邻点。
 
 ## 安装
 

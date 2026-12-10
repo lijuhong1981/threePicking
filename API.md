@@ -223,7 +223,7 @@
 <a name="Picking+raycastNearest"></a>
 
 ### picking.raycastNearest(target, [options]) ⇒ <code>PickedResult</code> \| <code>undefined</code>
-射线检测某个目标对象，即CPU拾取，只返回最近的相交结果对象
+射线检测某个目标对象，即CPU拾取，只返回最近的相交结果对象。对Points对象，会在阈值内的多个顶点交点中选择离射线最近（distanceToRay最小）的一个，避免选中相邻点。
 
 **Kind**: instance method of [<code>Picking</code>](#Picking)  
 **Returns**: <code>PickedResult</code> \| <code>undefined</code> - 返回与射线相交最近的结果对象，如果没有相交则返回undefined，详见[PickedResult](#Picking.PickedResult)  

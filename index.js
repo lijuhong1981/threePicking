@@ -3,7 +3,7 @@ import Destroyable from "@lijuhong1981/jsdestroy/src/Destroyable.js";
 import getNDCInElement from '@lijuhong1981/jsmath/src/getNDCInElement.js';
 import ndcToWindowPosition from "@lijuhong1981/jsmath/src/ndcToWindowPosition.js";
 import { intersectObject, intersectObjects, traverse, traverseVisible } from "@lijuhong1981/three.utils";
-import { Camera, Color, FloatType, Line, LinearFilter, LinearSRGBColorSpace, LineBasicMaterial, LineDashedMaterial, Material, Mesh, MeshBasicMaterial, Object3D, OrthographicCamera, PlaneGeometry, Points, PointsMaterial, Ray, Raycaster, RenderTarget, RGBAFormat, Scene, ShaderMaterial, Sprite, SpriteMaterial, UnsignedByteType, Vector2, Vector3, Vector4, WebGLRenderer } from "three";
+import { Camera, Color, DoubleSide, FloatType, FrontSide, Line, LinearFilter, LinearSRGBColorSpace, LineBasicMaterial, LineDashedMaterial, Material, Mesh, MeshBasicMaterial, Object3D, OrthographicCamera, PlaneGeometry, Points, PointsMaterial, Ray, Raycaster, RenderTarget, RGBAFormat, Scene, ShaderMaterial, Sprite, SpriteMaterial, UnsignedByteType, Vector2, Vector3, Vector4, WebGLRenderer } from "three";
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { LineSegments2 } from "three/addons/lines/LineSegments2.js";
 import { floor, fract, modelViewProjection, vec4 } from "three/tsl";
@@ -12,6 +12,14 @@ import { Line2NodeMaterial, MeshBasicNodeMaterial, NodeMaterial, QuadMesh, WebGP
 const scratchVector2 = new Vector2(),
     scratchVector3 = new Vector3(),
     scratchWindowPosition = new Vector3();
+
+/**
+ * GPU拾取采样区域边长（drawing-buffer像素，必须为奇数）。
+ * 线/点等细图元在单像素采样下容易漏检，用一个小邻域提高命中率：
+ * 中心像素优先；非中心像素只接受线/点类对象，避免放大普通网格的拾取范围。
+ * @ignore
+*/
+const PickSampleSize = 3;
 
 /**
  * 拾取模式枚举
@@ -82,39 +90,73 @@ const UnpackFactors3 = new Vector3(
 /**
  * 解码RGB颜色到深度值。
  * @param {Float32Array} floatBuffer
+ * @param {number} [offset=0] - 像素在缓冲区中的起始下标
  * @returns {number}
  * @ignore
 */
-function unpackRGBToDepth(floatBuffer) {
-    scratchVector3.set(floatBuffer[0], floatBuffer[1], floatBuffer[2]);
+function unpackRGBToDepth(floatBuffer, offset = 0) {
+    scratchVector3.set(floatBuffer[offset], floatBuffer[offset + 1], floatBuffer[offset + 2]);
     return scratchVector3.dot(UnpackFactors3);
 };
 /**
- * 深度材质，参考three.js的MeshDepthMaterial实现，并针对拾取场景进行了优化，确保在拾取时能正确编码和解码深度值。
+ * 计算回读缓冲区的行步长（元素数）。
+ * WebGL的回读是紧凑排列；WebGPU的copyTextureToBuffer按256字节对齐，行之间可能有padding。
+ * 通过缓冲区长度反推：紧凑时得到 width*4，WebGPU时得到对齐后的步长。
+ * @param {TypedArray} buffer
+ * @param {number} width
+ * @param {number} height
+ * @returns {number}
  * @ignore
 */
-const depthMaterial = new ShaderMaterial({
-    uniforms: {
-        size: { value: 1.0 },
-        scale: { value: 1.0 },
-        sizeAttenuation: { value: 0.0 },
-    },
-    vertexShader: `
+function getBufferRowStride(buffer, width, height) {
+    return height > 1 ? (buffer.length - width * 4) / (height - 1) : width * 4;
+}
+/**
+ * 创建指定面朝向的深度材质，参考three.js的MeshDepthMaterial实现，并针对拾取场景进行了优化，确保在拾取时能正确编码和解码深度值。
+ * 顶点着色器包含 batching/morph/skinning/project_vertex 标准 chunk，使InstancedMesh、骨骼动画、
+ * 形变目标与BatchedMesh在深度阶段也能按最终渲染位置生成深度。
+ * 按side复用少量材质实例，既保证DoubleSide/BackSide对象有正确深度，又避免为每个对象创建材质。
+ * @param {number} side - 材质的渲染面朝向
+ * @returns {ShaderMaterial}
+ * @ignore
+*/
+function createDepthMaterial(side) {
+    return new ShaderMaterial({
+        side,
+        uniforms: {
+            size: { value: 1.0 },
+            scale: { value: 1.0 },
+            sizeAttenuation: { value: 0.0 },
+        },
+        vertexShader: `
           uniform float size;
           uniform float scale;
           uniform float sizeAttenuation;
           varying vec2 vHighPrecisionZW;
+
+          #include <common>
+          #include <batching_pars_vertex>
+          #include <morphtarget_pars_vertex>
+          #include <skinning_pars_vertex>
+
           void main() {
-            vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-            gl_Position = projectionMatrix * mvPosition;
-            vHighPrecisionZW = gl_Position.zw;
+            #include <batching_vertex>
+            #include <skinbase_vertex>
+            #include <morphinstance_vertex>
+            #include <begin_vertex>
+            #include <morphtarget_vertex>
+            #include <skinning_vertex>
+            #include <project_vertex>
+
             gl_PointSize = size;
             if (sizeAttenuation > 0.5) {
               gl_PointSize *= scale / -mvPosition.z;
             }
+
+            vHighPrecisionZW = gl_Position.zw;
           }
         `,
-    fragmentShader: `
+        fragmentShader: `
           varying vec2 vHighPrecisionZW;
 
           const vec4 PackFactors = vec4( 1.0, 256.0, 256.0 * 256.0, 256.0 * 256.0 * 256.0 );
@@ -139,7 +181,8 @@ const depthMaterial = new ShaderMaterial({
             gl_FragColor = packDepthToRGBA(depth);
           }
         `,
-});
+    });
+};
 /**
  * 深度材质，继承自NodeMaterial，参考three.js的MeshDepthMaterial实现，并针对拾取场景进行了优化，确保在拾取时能正确编码和解码深度值
  * @ignore
@@ -150,11 +193,12 @@ class MeshDepthNodeMaterial extends NodeMaterial {
         return 'MeshDepthNodeMaterial';
     }
 
-    constructor() {
+    constructor(side = FrontSide) {
         super();
 
         this.isMeshDepthNodeMaterial = true;
         this.name = 'MeshDepthNodeMaterial';
+        this.side = side;
         this.fog = false;
         this.lights = false;
         this.toneMapped = false;
@@ -186,7 +230,6 @@ class MeshDepthNodeMaterial extends NodeMaterial {
         );
     }
 };
-const depthNodeMaterial = new MeshDepthNodeMaterial();
 // #endregion
 
 /**
@@ -225,6 +268,16 @@ function getRandomHexColor(pickingObjects) {
         hexColor = getRandomColor();
     }
     return hexColor;
+}
+/**
+ * 获取材质对应的渲染面朝向。
+ * 多材质数组无法用单一side表达，拾取时使用DoubleSide，保证两侧都能被命中。
+ * @param {Material|Array<Material>} material
+ * @returns {number}
+ * @ignore
+*/
+function getMaterialSide(material) {
+    return Array.isArray(material) ? DoubleSide : (material.side ?? FrontSide);
 }
 /**
  * @param {Object3D} object
@@ -304,12 +357,16 @@ function createPickMaterial(object, hexColor) {
 */
 function replaceToPickMaterial(object, pickMaterial, originalMaterials, originalFrustumCulleds) {
     originalMaterials.set(object, object.material);
+    // 每次拾取时同步原材质的面朝向与深度测试：
+    // - side：DoubleSide/BackSide对象从背面观察时也能被拾取；
+    // - depthTest：保证遮挡关系与画面所见一致（depthWrite保持true，避免后方对象覆盖拾取颜色）。
+    pickMaterial.side = getMaterialSide(object.material);
+    pickMaterial.depthTest = Array.isArray(object.material) ? true : object.material.depthTest;
     if (object.isSprite) {
         pickMaterial.rotation = object.material.rotation;
         pickMaterial.sizeAttenuation = object.material.sizeAttenuation;
-        pickMaterial.depthTest = object.material.depthTest;
         // sizeAttenuation=false 时 Sprite 在屏幕上是固定像素大小，但世界空间包围体仍很小；
-        // GPU 拾取使用 setViewOffset 只渲染 1 像素，视锥极窄，远距离时该包围体会被视锥剔除，导致拾取不到。
+        // GPU 拾取使用 setViewOffset 只渲染拾取点周围的一小块区域，视锥极窄，远距离时该包围体会被视锥剔除，导致拾取不到。
         // 临时关闭视锥剔除，确保 Sprite 仍会参与渲染。
         if (object.material.sizeAttenuation === false) {
             originalFrustumCulleds.set(object, object.frustumCulled);
@@ -323,7 +380,7 @@ function replaceToPickMaterial(object, pickMaterial, originalMaterials, original
         pickMaterial.dashOffset = object.material.dashOffset;
         pickMaterial.gapSize = object.material.gapSize;
         pickMaterial.scale = object.material.scale;
-        // renderPick 使用 setViewOffset 只渲染 1 像素，视锥极窄，
+        // renderPick 使用 setViewOffset 只渲染拾取点周围的一小块区域，视锥极窄，
         // Line 的包围球易被剔除。必须始终临时关闭视锥剔除，确保 Line 参与渲染。
         originalFrustumCulleds.set(object, object.frustumCulled);
         object.frustumCulled = false;
@@ -335,7 +392,7 @@ function replaceToPickMaterial(object, pickMaterial, originalMaterials, original
         pickMaterial.dashSize = object.material.dashSize;
         pickMaterial.gapSize = object.material.gapSize;
         pickMaterial.scale = object.material.scale;
-        // renderPick 使用 setViewOffset 只渲染 1 像素，视锥极窄，
+        // renderPick 使用 setViewOffset 只渲染拾取点周围的一小块区域，视锥极窄，
         // Line 的包围球易被剔除。必须始终临时关闭视锥剔除，确保 Line 参与渲染。
         originalFrustumCulleds.set(object, object.frustumCulled);
         object.frustumCulled = false;
@@ -343,7 +400,7 @@ function replaceToPickMaterial(object, pickMaterial, originalMaterials, original
         pickMaterial.linewidth = object.material.linewidth;
         pickMaterial.linecap = object.material.linecap;
         pickMaterial.linejoin = object.material.linejoin;
-        // renderPick 使用 setViewOffset 只渲染 1 像素，视锥极窄，
+        // renderPick 使用 setViewOffset 只渲染拾取点周围的一小块区域，视锥极窄，
         // Line 的包围球易被剔除。必须始终临时关闭视锥剔除，确保 Line 参与渲染。
         originalFrustumCulleds.set(object, object.frustumCulled);
         object.frustumCulled = false;
@@ -355,15 +412,14 @@ function replaceToPickMaterial(object, pickMaterial, originalMaterials, original
         pickMaterial.gapSize = object.material.gapSize;
         pickMaterial.dashScale = object.material.dashScale;
         pickMaterial.dashOffset = object.material.dashOffset;
-        // renderPick 使用 setViewOffset 只渲染 1 像素，视锥极窄，
+        // renderPick 使用 setViewOffset 只渲染拾取点周围的一小块区域，视锥极窄，
         // Line 的包围球易被剔除。必须始终临时关闭视锥剔除，确保 Line 参与渲染。
         originalFrustumCulleds.set(object, object.frustumCulled);
         object.frustumCulled = false;
     } else if (object.isPoints) {
         pickMaterial.size = object.material.size;
         pickMaterial.sizeAttenuation = object.material.sizeAttenuation;
-        pickMaterial.depthTest = object.material.depthTest;
-        // renderPick 使用 setViewOffset 只渲染 1 像素，视锥极窄，
+        // renderPick 使用 setViewOffset 只渲染拾取点周围的一小块区域，视锥极窄，
         // Points 的包围球易被剔除。临时关闭视锥剔除，确保 Points 参与渲染。
         originalFrustumCulleds.set(object, object.frustumCulled);
         object.frustumCulled = false;
@@ -446,20 +502,21 @@ class Picking extends Destroyable {
             magFilter: LinearFilter,
         });
         /**
-         * 深度材质
-         * @type {Material}
+         * 深度材质映射表，按材质的side区分并复用（最多3个），
+         * 保证DoubleSide/BackSide对象也能生成正确的深度，同时避免为每个对象创建材质。
+         * @type {Map<number, Material>}
          * @readonly
          * @private
         */
-        this.depthMaterial = this.isWebGLRenderer ? depthMaterial : depthNodeMaterial;
+        this.depthMaterials = new Map();
         /**
          * 颜色拾取渲染目标
          * @type {RenderTarget}
          * @readonly
          * @private
-         * @description 只有1个像素大小，只渲染拾取点位置。
+         * @description PickSampleSize×PickSampleSize像素，只渲染拾取点周围的一小块区域。
         */
-        this.pickingColorRenderTarget = new RenderTarget(1, 1, {
+        this.pickingColorRenderTarget = new RenderTarget(PickSampleSize, PickSampleSize, {
             format: RGBAFormat,
             type: UnsignedByteType,
             minFilter: LinearFilter,
@@ -470,9 +527,9 @@ class Picking extends Destroyable {
          * @type {RenderTarget}
          * @readonly
          * @private
-         * @description 只有1个像素大小，只渲染拾取点位置。
+         * @description PickSampleSize×PickSampleSize像素，只渲染拾取点周围的一小块区域。
         */
-        this.pickingDepthRenderTarget = new RenderTarget(1, 1, {
+        this.pickingDepthRenderTarget = new RenderTarget(PickSampleSize, PickSampleSize, {
             format: RGBAFormat,
             type: FloatType,
             minFilter: LinearFilter,
@@ -627,8 +684,8 @@ class Picking extends Destroyable {
         }
 
         this._sessions = {
-            ubyteBuffer: new Uint8Array(4),
-            floatBuffer: new Float32Array(4),
+            ubyteBuffer: new Uint8Array(4 * PickSampleSize * PickSampleSize),
+            floatBuffer: new Float32Array(4 * PickSampleSize * PickSampleSize),
             debugColorPicking: false,
             debugDepthPicking: false,
         };
@@ -640,6 +697,20 @@ class Picking extends Destroyable {
     */
     get canvas() {
         return this.renderer.domElement;
+    }
+    /**
+     * 获取指定面朝向对应的深度材质（按需创建并复用）。
+     * @param {number} side - 材质的渲染面朝向
+     * @returns {Material}
+     * @private
+    */
+    _getDepthMaterial(side) {
+        let material = this.depthMaterials.get(side);
+        if (material === undefined) {
+            material = this.isWebGLRenderer ? createDepthMaterial(side) : new MeshDepthNodeMaterial(side);
+            this.depthMaterials.set(side, material);
+        }
+        return material;
     }
     /**
      * 确保拾取结果函数，用于确保拾取结果对象的属性完整，可由用户自定义。
@@ -712,7 +783,7 @@ class Picking extends Destroyable {
      * @param {Object3D} object - 可拾取对象
     */
     registerObject(object) {
-        object.traverse((child) => {
+        traverse(object, (child) => {
             // InstancedSpriteCollection：注册其所有sprite的拾取颜色，不再深入其内部mesh
             if (child.isInstancedSpriteCollection) {
                 this.instancedSpriteCollections.add(child);
@@ -722,7 +793,7 @@ class Picking extends Destroyable {
             }
             // InstancedSpriteMesh：由所属Collection统一处理，跳过
             if (child.isInstancedSpriteMesh)
-                return true;
+                return true; //停止遍历子对象
             if (this.pickingMaterials.has(child)) {
                 console.warn('该对象已注册。', child);
                 return;
@@ -745,7 +816,7 @@ class Picking extends Destroyable {
      * @param {Object3D} object - 可拾取对象
     */
     unregisterObject(object) {
-        object.traverse((child) => {
+        traverse(object, (child) => {
             // InstancedSpriteCollection：注销其所有sprite的拾取颜色
             if (child.isInstancedSpriteCollection) {
                 this.instancedSpriteCollections.delete(child);
@@ -756,10 +827,10 @@ class Picking extends Destroyable {
                         this.pickingObjects.delete(pickId);
                     }
                 }
-                return true;
+                return true; //停止遍历子对象
             }
             if (child.isInstancedSpriteMesh)
-                return true;
+                return true; //停止遍历子对象
             const pickMaterial = this.pickingMaterials.get(child);
             if (pickMaterial) {
                 this.pickingMaterials.delete(child);
@@ -843,7 +914,38 @@ class Picking extends Destroyable {
         return result;
     }
     /**
-     * 射线检测某个目标对象，即CPU拾取，只返回最近的相交结果对象
+     * 从射线检测结果中选出最近的结果。
+     * Points对象在阈值内可能返回多个顶点交点，若直接按distance取第一个可能选到相邻点；
+     * 因此对同一Points对象先选出distanceToRay最小（离射线最近）的交点，再参与跨对象比较。
+     * @param {Array<PickedResult>} results - raycast结果数组，按距离升序
+     * @returns {PickedResult|undefined}
+     * @private
+    */
+    _selectNearest(results) {
+        if (!results || results.length === 0)
+            return undefined;
+        // 同一Points对象只保留离射线最近的交点
+        const nearestOfPoints = new Map();
+        for (const result of results) {
+            const object = result && result.object;
+            if (!object || object.isPoints !== true)
+                continue;
+            const current = nearestOfPoints.get(object);
+            if (current === undefined || (result.distanceToRay ?? Infinity) < (current.distanceToRay ?? Infinity))
+                nearestOfPoints.set(object, result);
+        }
+        // results已按distance升序，返回第一个有效结果（非Points的，或Points对象的最优交点）
+        for (const result of results) {
+            const object = result && result.object;
+            if (object && object.isPoints === true && nearestOfPoints.get(object) !== result)
+                continue;
+            return result;
+        }
+        return results[0];
+    }
+    /**
+     * 射线检测某个目标对象，即CPU拾取，只返回最近的相交结果对象。
+     * 对Points对象，会在阈值内的多个顶点交点中选择离射线最近（distanceToRay最小）的一个，避免选中相邻点。
      * @param {Scene|Object3D|Array<Object3D>} target - 要检测的目标对象
      * @param {object} [options] - 配置参数
      * @param {number} [options.near] - 射线检测的最近距离，默认0
@@ -854,9 +956,7 @@ class Picking extends Destroyable {
      * @returns {PickedResult|undefined} 返回与射线相交最近的结果对象，如果没有相交则返回undefined，详见{@link Picking.PickedResult}
     */
     raycastNearest(target, options = {}) {
-        const result = this.raycast(target, options);
-        if (result && result.length > 0)
-            return result[0];
+        return this._selectNearest(this.raycast(target, options));
     }
     /**
      * 根据射线对象进行射线检测，即CPU拾取，返回所有相交结果数组
@@ -889,9 +989,7 @@ class Picking extends Destroyable {
      * @returns {PickedResult|undefined} 返回与射线相交最近的结果对象，如果没有相交则返回undefined，详见{@link Picking.PickedResult}
     */
     raycastNearestFromRay(ray, target, options) {
-        const result = this.raycastFromRay(ray, target, options);
-        if (result && result.length > 0)
-            return result[0];
+        return this._selectNearest(this.raycastFromRay(ray, target, options));
     }
     /**
      * 指定原点和方向的射线检测，即CPU拾取
@@ -926,9 +1024,7 @@ class Picking extends Destroyable {
      * @returns {PickedResult|undefined} 返回与射线相交最近的结果对象，如果没有相交则返回undefined，详见{@link Picking.PickedResult}
     */
     raycastNearestFromDirection(origin, direction, target, options) {
-        const result = this.raycastFromDirection(origin, direction, target, options);
-        if (result && result.length > 0)
-            return result[0];
+        return this._selectNearest(this.raycastFromDirection(origin, direction, target, options));
     }
     /**
      * 从相机发射射线进行检测，即CPU拾取，返回所有相交结果数组
@@ -963,9 +1059,7 @@ class Picking extends Destroyable {
      * @returns {PickedResult|undefined} 返回与射线相交最近的结果对象，如果没有相交则返回undefined，详见{@link Picking.PickedResult}
      */
     raycastNearestFromCamera(ndc, camera, target, options) {
-        const result = this.raycastFromCamera(ndc, camera, target, options);
-        if (result && result.length > 0)
-            return result[0];
+        return this._selectNearest(this.raycastFromCamera(ndc, camera, target, options));
     }
     /**
      * 从窗口位置发射射线进行检测，即CPU拾取，返回所有相交结果数组
@@ -1000,9 +1094,7 @@ class Picking extends Destroyable {
      * @returns {PickedResult|undefined} 返回与射线相交最近的结果对象，如果没有相交则返回undefined，详见{@link Picking.PickedResult}
     */
     raycastNearestFromWindow(windowPosition, canvas, camera, target, options) {
-        const result = this.raycastFromWindow(windowPosition, canvas, camera, target, options);
-        if (result && result.length > 0)
-            return result[0];
+        return this._selectNearest(this.raycastFromWindow(windowPosition, canvas, camera, target, options));
     }
     /**
      * 从起点到终点发射射线进行检测，即CPU拾取，返回所有相交结果数组
@@ -1033,9 +1125,7 @@ class Picking extends Destroyable {
      * @returns {PickedResult|undefined} 返回与射线相交最近的结果对象，如果没有相交则返回undefined，详见{@link Picking.PickedResult}
     */
     raycastNearestFromPoints(from, to, target, options) {
-        const result = this.raycastFromPoints(from, to, target, options);
-        if (result && result.length > 0)
-            return result[0];
+        return this._selectNearest(this.raycastFromPoints(from, to, target, options));
     }
     /**
      * 渲染拾取场景，包含颜色与深度
@@ -1050,7 +1140,7 @@ class Picking extends Destroyable {
      * @private
     */
     renderScene(renderer, camera, target, colorRenderTarget, depthRenderTarget, options = {}) {
-        const { pickingMaterials, originalParents, originalMaterials, originalVisibles, originalFrustumCulleds, depthMaterial } = this;
+        const { pickingMaterials, originalParents, originalMaterials, originalVisibles, originalFrustumCulleds } = this;
         const ignoreInvisible = options.ignoreInvisible ?? this.ignoreInvisible;
         const checkIgnore = options.checkIgnore;
         const hasCheckIgnore = (typeof checkIgnore === 'function');
@@ -1063,12 +1153,14 @@ class Picking extends Destroyable {
         } else if (target.isObject3D) {
             scene = this.pickingScene;
             originalParents.set(target, target.parent);
-            scene.add(target);
+            // 使用attach保持世界变换：普通add会在渲染时按本地矩阵重算世界矩阵，
+            // 导致嵌套在有变换的父级下的目标渲染到错误位置，从而GPU拾取错位。
+            scene.attach(target);
         } else if (Array.isArray(target)) {
             scene = this.pickingScene;
             target.forEach(child => {
                 originalParents.set(child, child.parent);
-                scene.add(child);
+                scene.attach(child);
             });
         } else {
             throw new Error("target参数必须是Scene、Object3D或Object3D数组类型。");
@@ -1156,20 +1248,27 @@ class Picking extends Destroyable {
                 }
             }
             // 其余对象：按对象替换为深度材质（overrideMaterial 会覆盖实例化精灵材质，故改为按对象替换）
+            // 深度材质按原材质的side复用共享实例；深度阶段固定depthTest/depthWrite为true，
+            // 以得到该像素最近的几何深度（若depthTest为false则被遮挡对象不写深度，回读会失败）。
             const depthCallback = (child) => {
                 if (child.isInstancedSpriteCollection) return true;
                 if (child.isInstancedSpriteMesh) return true; // 已通过 enableDepth 处理
                 if (child.material) {
-                    originalMaterials.set(child, child.material);
-                    child.material = depthMaterial;
+                    const originalMaterial = child.material;
+                    originalMaterials.set(child, originalMaterial);
+                    child.material = this._getDepthMaterial(getMaterialSide(originalMaterial));
                 }
             };
             ignoreInvisible ? traverseVisible(scene, depthCallback) : traverse(scene, depthCallback);
             // 匹配Points对象的点大小（gl_PointSize 按画布dpr与高度校准，仅WebGL深度材质有uniforms）
-            if (pointsSize !== undefined && depthMaterial.uniforms) {
-                depthMaterial.uniforms.size.value = pointsSize * renderer.getPixelRatio();
-                depthMaterial.uniforms.scale.value = renderer.domElement.clientHeight * 0.5;
-                depthMaterial.uniforms.sizeAttenuation.value = pointsSizeAttenuation ? 1 : 0;
+            if (pointsSize !== undefined) {
+                this.depthMaterials.forEach((material) => {
+                    if (material.uniforms) {
+                        material.uniforms.size.value = pointsSize * renderer.getPixelRatio();
+                        material.uniforms.scale.value = renderer.domElement.clientHeight * 0.5;
+                        material.uniforms.sizeAttenuation.value = pointsSizeAttenuation ? 1 : 0;
+                    }
+                });
             }
             renderer.setRenderTarget(depthRenderTarget);
             // render the scene
@@ -1209,13 +1308,49 @@ class Picking extends Destroyable {
         // restore the object to its original parent
         if (originalParents.size > 0) {
             originalParents.forEach((parent, child) => {
+                // 同样使用attach还原，确保世界变换保持不变
                 if (parent)
-                    parent.add(child);
+                    parent.attach(child);
                 else
                     child.removeFromParent();
             });
             originalParents.clear();
         }
+    }
+    /**
+     * 计算拾取采样区域（drawing-buffer像素坐标）：以光标所在像素为中心，边长PickSampleSize。
+     * @param {WebGLRenderer|WebGPURenderer} renderer - 渲染器实例
+     * @param {Vector2} windowPosition - 窗口坐标位置
+     * @returns {{x:number,y:number,fullWidth:number,fullHeight:number,clientWidth:number,clientHeight:number}}
+     * @private
+    */
+    _getPickRegion(renderer, windowPosition) {
+        const canvas = renderer.domElement;
+        const fullWidth = canvas.width;
+        const fullHeight = canvas.height;
+        const half = Math.floor(PickSampleSize / 2);
+        return {
+            x: Math.floor(windowPosition.x * fullWidth / canvas.clientWidth) - half,
+            y: Math.floor(windowPosition.y * fullHeight / canvas.clientHeight) - half,
+            fullWidth,
+            fullHeight,
+            clientWidth: canvas.clientWidth,
+            clientHeight: canvas.clientHeight,
+        };
+    }
+    /**
+     * 将采样区域内的像素坐标转换为窗口（CSS像素）坐标。
+     * @param {object} region - _getPickRegion的返回值
+     * @param {number} pixelX - 像素列索引
+     * @param {number} pixelY - 像素行索引
+     * @returns {{x:number,y:number}}
+     * @private
+    */
+    _pixelToWindowPosition(region, pixelX, pixelY) {
+        return {
+            x: (region.x + pixelX + 0.5) * region.clientWidth / region.fullWidth,
+            y: (region.y + pixelY + 0.5) * region.clientHeight / region.fullHeight,
+        };
     }
     /**
      * 根据窗口位置渲染拾取场景，只渲染窗口位置对应的像素点，包含颜色与深度
@@ -1232,19 +1367,17 @@ class Picking extends Destroyable {
      * @private
     */
     renderOnWindowPosition(renderer, windowPosition, camera, target, colorRenderTarget, depthRenderTarget, options = {}) {
-        // set the view offset to represent just a single pixel under the canvasPosition
-        // const pixelRatio = renderer.getPixelRatio();
-        // const x = windowPosition.x * pixelRatio;
-        // const y = windowPosition.y * pixelRatio;
-        const x = windowPosition.x;
-        const y = windowPosition.y;
+        // 采样区域以光标所在的 drawing-buffer 像素为中心，1个RT像素对应1个drawing-buffer像素
+        // （gl_PointSize等屏幕空间尺寸的单位是drawing-buffer像素，这样颜色/深度拾取的点大小
+        // 才能与屏幕上可见的点一致，DPR>1时不会放大）。
+        const region = this._getPickRegion(renderer, windowPosition);
         camera.setViewOffset(
-            renderer.domElement.clientWidth,  // full width
-            renderer.domElement.clientHeight, // full height
-            x,                          // rect x
-            y,                          // rect y
-            1,                          // rect width
-            1,                          // rect height
+            region.fullWidth,   // full width (drawing buffer)
+            region.fullHeight,  // full height (drawing buffer)
+            region.x,           // rect x
+            region.y,           // rect y
+            PickSampleSize,     // rect width
+            PickSampleSize,     // rect height
         );
         try {
             // render to picking render target
@@ -1271,33 +1404,47 @@ class Picking extends Destroyable {
         const pickTarget = options.pickTarget ?? PickTargetType.ALL;
         const pickObject = pickTarget === PickTargetType.POSITION ? false : true;
         const pickPosition = pickTarget === PickTargetType.OBJECT ? false : true;
+        const region = this._getPickRegion(renderer, windowPosition);
 
         this.renderOnWindowPosition(renderer, windowPosition, camera, target, (pickObject ? pickingColorRenderTarget : undefined), (pickPosition ? pickingDepthRenderTarget : undefined), options);
 
         let object = undefined, position = undefined;
+        let pixelX = Math.floor(PickSampleSize / 2), pixelY = Math.floor(PickSampleSize / 2);
         if (pickObject) {
-            // read the color render target pixel
+            // read the color render target pixels
             const ubyteBuffer = this._sessions.ubyteBuffer;
             renderer.readRenderTargetPixels(
                 pickingColorRenderTarget,
                 0, // x
                 0, // y
-                1, // width
-                1, // height
+                PickSampleSize, // width
+                PickSampleSize, // height
                 ubyteBuffer);
-            object = this._decodeColorBuffer(ubyteBuffer);
+            const picked = this._findPickColorPixel(ubyteBuffer);
+            object = picked.object;
+            if (object !== undefined) {
+                pixelX = picked.pixelX;
+                pixelY = picked.pixelY;
+            }
         }
         if (pickPosition) {
-            // read the depth render target pixel
+            // read the depth render target pixels
             const floatBuffer = this._sessions.floatBuffer;
             renderer.readRenderTargetPixels(
                 pickingDepthRenderTarget,
                 0, // x
                 0, // y
-                1, // width
-                1, // height
+                PickSampleSize, // width
+                PickSampleSize, // height
                 floatBuffer);
-            position = this._decodeDepthBuffer(floatBuffer, renderer, windowPosition, camera);
+            if (!pickObject) {
+                // 仅拾取位置时，自行寻找离采样中心最近的合法深度像素
+                const picked = this._findPickDepthPixel(floatBuffer);
+                pixelX = picked.pixelX;
+                pixelY = picked.pixelY;
+            }
+            // 使用与颜色像素相同的采样点解码位置，保证object与position对应同一像素
+            position = this._decodeDepthBuffer(floatBuffer, renderer, this._pixelToWindowPosition(region, pixelX, pixelY), camera, pixelX, pixelY);
         }
         if (object || position) {
             const result = {};
@@ -1309,30 +1456,81 @@ class Picking extends Destroyable {
         }
     }
     /**
-     * 从颜色缓冲区解码拾取对象ID并返回对应对象。
+     * 从颜色缓冲区中选出离采样区域中心最近的拾取对象。
+     * 中心像素优先；非中心像素只接受线/点类对象（它们较细，单像素采样容易漏检），
+     * 避免放大普通网格/精灵的拾取范围。
      * @param {Uint8Array} buffer - 颜色缓冲区
-     * @returns {Object3D|undefined} 拾取到的对象实例，未拾取到则返回undefined。
+     * @returns {{object: Object3D|undefined, pixelX: number, pixelY: number}}
      * @private
     */
-    _decodeColorBuffer(buffer) {
-        const id =
-            (buffer[0] << 16) |
-            (buffer[1] << 8) |
-            (buffer[2] << 0);
-        return this.pickingObjects.get(id);
+    _findPickColorPixel(buffer) {
+        const size = PickSampleSize;
+        const center = Math.floor(size / 2);
+        const rowStride = getBufferRowStride(buffer, size, size);
+        let object, pixelX = center, pixelY = center, bestDistance = Infinity;
+        for (let y = 0; y < size; y++) {
+            for (let x = 0; x < size; x++) {
+                const offset = y * rowStride + x * 4;
+                const id = (buffer[offset] << 16) | (buffer[offset + 1] << 8) | buffer[offset + 2];
+                if (id === 0) continue;
+                const hit = this.pickingObjects.get(id);
+                if (hit === undefined) continue;
+                const distance = Math.abs(x - center) + Math.abs(y - center);
+                if (distance > 0 && !(hit.isLine || hit.isLineSegments2 || hit.isPoints))
+                    continue;
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    object = hit;
+                    pixelX = x;
+                    pixelY = y;
+                }
+            }
+        }
+        return { object, pixelX, pixelY };
+    }
+    /**
+     * 从深度缓冲区中选出离采样区域中心最近的合法深度像素。
+     * @param {Float32Array} floatBuffer - 深度缓冲区
+     * @returns {{pixelX: number, pixelY: number, found: boolean}}
+     * @private
+    */
+    _findPickDepthPixel(floatBuffer) {
+        const size = PickSampleSize;
+        const center = Math.floor(size / 2);
+        const rowStride = getBufferRowStride(floatBuffer, size, size);
+        let pixelX = center, pixelY = center, bestDistance = Infinity, found = false;
+        for (let y = 0; y < size; y++) {
+            for (let x = 0; x < size; x++) {
+                const offset = y * rowStride + x * 4;
+                if (floatBuffer[offset + 3] <= 0) continue;
+                if (unpackRGBToDepth(floatBuffer, offset) === 0) continue;
+                const distance = Math.abs(x - center) + Math.abs(y - center);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    pixelX = x;
+                    pixelY = y;
+                    found = true;
+                }
+            }
+        }
+        return { pixelX, pixelY, found };
     }
     /**
      * 从深度缓冲区解码世界坐标位置。
      * @param {Float32Array} floatBuffer - 深度缓冲区
      * @param {WebGLRenderer|WebGPURenderer} renderer - 渲染器实例
-     * @param {Vector2} windowPosition - 窗口坐标位置，格式：{x: number, y: number}
+     * @param {Vector2} windowPosition - 窗口中对应的坐标位置，格式：{x: number, y: number}
      * @param {Camera} camera - 相机
+     * @param {number} [pixelX] - 像素列索引
+     * @param {number} [pixelY] - 像素行索引
      * @returns {Vector3|undefined} 拾取到的世界坐标位置，未拾取到则返回undefined。
      * @private
     */
-    _decodeDepthBuffer(floatBuffer, renderer, windowPosition, camera) {
-        if (floatBuffer[3] > 0) {
-            const depth = unpackRGBToDepth(floatBuffer);
+    _decodeDepthBuffer(floatBuffer, renderer, windowPosition, camera, pixelX = Math.floor(PickSampleSize / 2), pixelY = Math.floor(PickSampleSize / 2)) {
+        const rowStride = getBufferRowStride(floatBuffer, PickSampleSize, PickSampleSize);
+        const offset = pixelY * rowStride + pixelX * 4;
+        if (floatBuffer[offset + 3] > 0) {
+            const depth = unpackRGBToDepth(floatBuffer, offset);
             if (depth !== 0) {
                 const ndc = getNDCInElement(renderer.domElement, windowPosition, scratchVector3);
                 ndc.z = depth * 2 - 1;
@@ -1360,7 +1558,9 @@ class Picking extends Destroyable {
                 result.position = result.point = match.point;
             return result;
         }
-        return this.raycastNearestFromWindow(windowPosition, canvas, camera, result.object, options);
+        // 射线未命中时保留GPU已命中的对象，避免把拾取结果整体丢弃
+        // （骨骼/形变网格、Points/Line2阈值、自定义raycast等场景下两者可能不一致）
+        return this.raycastNearestFromWindow(windowPosition, canvas, camera, result.object, options) ?? result;
     }
     /**
      * @param {WebGPURenderer} renderer - 渲染器实例
@@ -1383,31 +1583,45 @@ class Picking extends Destroyable {
         const pickTarget = options.pickTarget ?? PickTargetType.ALL;
         const pickObject = pickTarget === PickTargetType.POSITION ? false : true;
         const pickPosition = pickTarget === PickTargetType.OBJECT ? false : true;
+        const region = this._getPickRegion(renderer, windowPosition);
 
         this.renderOnWindowPosition(renderer, windowPosition, camera, target, (pickObject ? pickingColorRenderTarget : undefined), (pickPosition ? pickingDepthRenderTarget : undefined), options);
 
         let object = undefined, position = undefined;
+        let pixelX = Math.floor(PickSampleSize / 2), pixelY = Math.floor(PickSampleSize / 2);
         if (pickObject) {
-            // read the color render target pixel
+            // read the color render target pixels
             const ubyteBuffer = await renderer.readRenderTargetPixelsAsync(
                 pickingColorRenderTarget,
                 0, // x
                 0, // y
-                1, // width
-                1, // height
+                PickSampleSize, // width
+                PickSampleSize, // height
             );
-            object = this._decodeColorBuffer(ubyteBuffer);
+            const picked = this._findPickColorPixel(ubyteBuffer);
+            object = picked.object;
+            if (object !== undefined) {
+                pixelX = picked.pixelX;
+                pixelY = picked.pixelY;
+            }
         }
         if (pickPosition) {
-            // read the depth render target pixel
+            // read the depth render target pixels
             const floatBuffer = await renderer.readRenderTargetPixelsAsync(
                 pickingDepthRenderTarget,
                 0, // x
                 0, // y
-                1, // width
-                1, // height
+                PickSampleSize, // width
+                PickSampleSize, // height
             );
-            position = this._decodeDepthBuffer(floatBuffer, renderer, windowPosition, camera);
+            if (!pickObject) {
+                // 仅拾取位置时，自行寻找离采样中心最近的合法深度像素
+                const picked = this._findPickDepthPixel(floatBuffer);
+                pixelX = picked.pixelX;
+                pixelY = picked.pixelY;
+            }
+            // 使用与颜色像素相同的采样点解码位置，保证object与position对应同一像素
+            position = this._decodeDepthBuffer(floatBuffer, renderer, this._pixelToWindowPosition(region, pixelX, pixelY), camera, pixelX, pixelY);
         }
         if (object || position) {
             const result = {};
@@ -1587,6 +1801,8 @@ class Picking extends Destroyable {
         this.instancedSpritePickIds.clear();
         this.originalMaterials.clear();
         this.originalFrustumCulleds.clear();
+        this.depthMaterials.forEach(material => material.dispose());
+        this.depthMaterials.clear();
         this.pickingColorRenderTarget.dispose();
         this.pickingDepthRenderTarget.dispose();
         this.windowColorRenderTarget.dispose();

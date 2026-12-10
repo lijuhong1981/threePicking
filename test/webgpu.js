@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { WebGPURenderer } from 'three/webgpu';
 import Picking, { PickingMode, PickTargetType } from '../index.js';
 import { InstancedSpriteCollection } from '@lijuhong1981/three.instancedsprite';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 // ---------- 全局错误显示（方便定位运行时错误） ----------
 function showError(msg) {
@@ -25,6 +26,12 @@ scene.background = new THREE.Color(0x1b1b1f);
 const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
 camera.position.set(0, 0, 12);
 camera.lookAt(0, 0, 0);
+
+// ---------- 轨道控制器 ----------
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.update();
 
 // ---------- 拾取管理器 ----------
 const picking = new Picking(renderer);
@@ -187,8 +194,21 @@ function getWindowPosition(event) {
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
 }
 
+// ---------- 区分点击与轨道拖拽 ----------
+let pointerDownX = 0, pointerDownY = 0, pointerDragged = false;
+canvas.addEventListener('pointerdown', (e) => {
+    pointerDownX = e.clientX;
+    pointerDownY = e.clientY;
+    pointerDragged = false;
+});
+canvas.addEventListener('pointermove', (e) => {
+    if (e.buttons !== 0 && (Math.abs(e.clientX - pointerDownX) > 3 || Math.abs(e.clientY - pointerDownY) > 3))
+        pointerDragged = true;
+});
+
 // ---------- 点击拾取 ----------
 canvas.addEventListener('click', async (event) => {
+    if (pointerDragged) return; // 轨道拖拽后的点击不触发拾取
     const wp = getWindowPosition(event);
     const mode = getMode();
     const target = getTarget();
@@ -221,6 +241,7 @@ canvas.addEventListener('click', async (event) => {
 
 // ---------- 悬停拾取（仅拾取对象，验证 hover 场景） ----------
 canvas.addEventListener('mousemove', async (event) => {
+    if (event.buttons !== 0) return; // 拖拽/旋转时不触发hover拾取
     const wp = getWindowPosition(event);
     try {
         const result = await picking.pick(wp, camera, scene, { mode: PickingMode.NORMAL, pickTarget: PickTargetType.OBJECT });
@@ -243,6 +264,7 @@ window.addEventListener('resize', () => {
 // ---------- 渲染循环 ----------
 function animate() {
     requestAnimationFrame(animate);
+    controls.update();
     collection.update();          // 同步实例化精灵属性变化到 GPU
     renderer.render(scene, camera);
     picking.renderDebug(scene, camera); // 渲染调试视图（若开启）
