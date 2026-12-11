@@ -1,3 +1,5 @@
+> **⚠️ 已归档**：本仓库已迁移至 [threeLibrary](https://github.com/lijuhong1981/threeLibrary) monorepo（packages/Picking），后续维护请移步该仓库，本仓库仅作历史留存。
+
 # threePicking
 
 因threejs自带的拾取只有射线检测一种方式，当场景较大，几何体数量较多时，检测性能就低下，经常导致页面卡顿。
